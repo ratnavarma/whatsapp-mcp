@@ -1,0 +1,8 @@
+.git
+logs
+**/.venv
+**/__pycache__
+whatsapp-bridge/store
+whatsapp-bridge/whatsapp-bridge
+*.sh
+!start.sh
