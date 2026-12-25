@@ -3,6 +3,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
 import os.path
+import re
 import requests
 import json
 import audio
@@ -46,6 +47,22 @@ class MessageContext:
     message: Message
     before: List[Message]
     after: List[Message]
+
+# Text written by other people (message text, chat and contact names) is put
+# between these markers in the text the tools return, so an assistant can tell it
+# apart from its owner's instructions. A marker inside the text itself is removed
+# so that the text cannot end the marked part early. The owner's own messages stay
+# unmarked: Helm reads his replies from this text.
+UNTRUSTED_START = "<untrusted-whatsapp-text>"
+UNTRUSTED_END = "</untrusted-whatsapp-text>"
+_MARKER_RE = re.compile(r"<\s*/?\s*untrusted-whatsapp-text\s*>", re.IGNORECASE)
+
+
+def mark_untrusted(text):
+    if not text:
+        return text
+    return UNTRUSTED_START + _MARKER_RE.sub("[marker removed]", str(text)) + UNTRUSTED_END
+
 
 def get_sender_name(sender_jid: str) -> str:
     try:
@@ -96,7 +113,7 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     output = ""
     
     if show_chat_info and message.chat_name:
-        output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] Chat: {message.chat_name} "
+        output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] Chat: {mark_untrusted(message.chat_name)} "
     else:
         output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
         
@@ -105,8 +122,8 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
         content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
     
     try:
-        sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
-        output += f"From: {sender_name}: {content_prefix}{message.content}\n"
+        sender_name = mark_untrusted(get_sender_name(message.sender)) if not message.is_from_me else "Me"
+        output += f"From: {sender_name}: {content_prefix}{message.content if message.is_from_me else mark_untrusted(message.content)}\n"
     except Exception as e:
         print(f"Error formatting message: {e}")
     return output
@@ -747,7 +764,8 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             result = response.json()
             if result.get("success", False):
                 path = result.get("path")
-                print(f"Media downloaded successfully: {path}")
+                # The path holds the file name that the sender chose; keep it out of the log.
+                print("Media downloaded successfully")
                 return path
             else:
                 print(f"Download failed: {result.get('message', 'Unknown error')}")

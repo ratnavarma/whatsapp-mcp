@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -204,6 +205,12 @@ type SendMessageRequest struct {
 
 // Function to send a WhatsApp message
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+	if mediaPath != "" {
+		if err := checkMediaPath(mediaPath); err != nil {
+			return false, fmt.Sprintf("Refused: %v", err)
+		}
+	}
+
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -288,7 +295,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			return false, fmt.Sprintf("Error uploading media: %v", err)
 		}
 
-		fmt.Println("Media uploaded", resp)
+		fmt.Println("Media uploaded")
 
 		// Create the appropriate message type based on media type
 		switch mediaType {
@@ -369,6 +376,34 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	return true, fmt.Sprintf("Message sent to %s", recipient)
+}
+
+// checkMediaPath refuses files that must never leave the host, whoever asks
+// for them: the bridge's own databases in store/ (WhatsApp session keys and all
+// stored chats) and kernel or secret pseudo-files. Media saved by
+// download_media lives in store/<chat>/ and stays allowed.
+func checkMediaPath(mediaPath string) error {
+	real, err := filepath.EvalSymlinks(mediaPath)
+	if err != nil {
+		return nil // missing file: os.ReadFile reports the error as before
+	}
+	if real, err = filepath.Abs(real); err != nil {
+		return err
+	}
+	for _, dir := range []string{"/proc", "/sys", "/dev", "/run/secrets"} {
+		if real == dir || strings.HasPrefix(real, dir+"/") {
+			return fmt.Errorf("files under %s may not be sent", dir)
+		}
+	}
+	if store, err := filepath.EvalSymlinks("store"); err == nil {
+		if store, err = filepath.Abs(store); err == nil && filepath.Dir(real) == store {
+			return fmt.Errorf("the bridge's own database files may not be sent")
+		}
+	}
+	if info, err := os.Stat(real); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("only regular files may be sent")
+	}
+	return nil
 }
 
 // Extract media info from a message
@@ -461,11 +496,12 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			direction = "→"
 		}
 
-		// Log based on message type
+		// Log based on message type. Text and file names stay in the database
+		// only: standard output ends up in the host's log service.
 		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			fmt.Printf("[%s] %s %s: [%s] (%d characters of text)\n", timestamp, direction, sender, mediaType, len(content))
 		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+			fmt.Printf("[%s] %s %s: (%d characters of text)\n", timestamp, direction, sender, len(content))
 		}
 	}
 }
@@ -562,7 +598,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := fmt.Sprintf("store/%s", strings.NewReplacer(":", "_", "/", "_", "\\", "_").Replace(chatJID))
 	localPath := ""
 
 	// Get media info from the database
@@ -589,6 +625,10 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	if err := os.MkdirAll(chatDir, 0755); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
+
+	// The file name comes from the sender of the message: keep only its last
+	// element so the file can never be written or read outside the chat folder.
+	filename = safeMediaFilename(filename)
 
 	// Generate a local path for the file
 	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
@@ -651,8 +691,19 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
-	fmt.Printf("Successfully downloaded %s media to %s (%d bytes)\n", mediaType, absPath, len(mediaData))
+	// The path holds the file name that the sender chose; keep it out of the log.
+	fmt.Printf("Successfully downloaded %s media for message %s (%d bytes)\n", mediaType, messageID, len(mediaData))
 	return true, mediaType, filename, absPath, nil
+}
+
+// safeMediaFilename reduces a sender-chosen file name to a plain name without
+// directory parts, so that it stays inside the chat folder.
+func safeMediaFilename(name string) string {
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	if name == "." || name == ".." || name == "/" {
+		return "media_" + time.Now().Format("20060102_150405")
+	}
+	return name
 }
 
 // Extract direct path from a WhatsApp media URL
@@ -675,6 +726,42 @@ func extractDirectPathFromURL(url string) string {
 	return "/" + pathPart
 }
 
+// Upper bounds for requests to /api/send, so that a confused or manipulated
+// assistant cannot flood contacts or get the account banned.
+const (
+	sendLimitPerMinute = 10
+	sendLimitPerDay    = 200
+)
+
+// sendLimiter remembers the times of recent send requests (sliding windows).
+type sendLimiter struct {
+	mu    sync.Mutex
+	times []time.Time
+}
+
+var outgoingSends = &sendLimiter{}
+
+func (l *sendLimiter) allow(now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	kept := l.times[:0]
+	lastMinute := 0
+	for _, t := range l.times {
+		if now.Sub(t) < 24*time.Hour {
+			kept = append(kept, t)
+			if now.Sub(t) < time.Minute {
+				lastMinute++
+			}
+		}
+	}
+	l.times = kept
+	if lastMinute >= sendLimitPerMinute || len(l.times) >= sendLimitPerDay {
+		return false
+	}
+	l.times = append(l.times, now)
+	return true
+}
+
 // Start a REST API server to expose the WhatsApp client functionality
 func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
 	// Handler for sending messages
@@ -692,6 +779,21 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
+		// Refuse when too many messages were sent recently. Malformed requests
+		// (answered with 400 below) use up no quota. Valid requests count even if
+		// the send then fails (not connected, refused file), so that a client
+		// retrying in a loop is slowed down as well.
+		wellFormed := req.Recipient != "" && (req.Message != "" || req.MediaPath != "")
+		if wellFormed && !outgoingSends.allow(time.Now()) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			json.NewEncoder(w).Encode(SendMessageResponse{
+				Success: false,
+				Message: fmt.Sprintf("Send limit reached (%d per minute, %d per day); try again later", sendLimitPerMinute, sendLimitPerDay),
+			})
+			return
+		}
+
 		// Validate request
 		if req.Recipient == "" {
 			http.Error(w, "Recipient is required", http.StatusBadRequest)
@@ -703,7 +805,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Println("Received request to send message", len(req.Message), "characters, with media:", req.MediaPath != "")
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
@@ -948,7 +1050,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
 	if err == nil && existingName != "" {
 		// Chat exists with a name, use that
-		logger.Infof("Using existing chat name for %s: %s", chatJID, existingName)
+		// Chat and contact names are chosen by other people; keep them out of the log.
+		logger.Infof("Using existing chat name for %s", chatJID)
 		return existingName
 	}
 
@@ -1001,7 +1104,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			}
 		}
 
-		logger.Infof("Using group name: %s", name)
+		logger.Infof("Using group name for %s", chatJID)
 	} else {
 		// This is an individual contact
 		logger.Infof("Getting name for contact: %s", chatJID)
@@ -1018,7 +1121,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			name = jid.User
 		}
 
-		logger.Infof("Using contact name: %s", name)
+		logger.Infof("Using contact name for %s", chatJID)
 	}
 
 	return name
@@ -1092,7 +1195,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
+				logger.Infof("Message length: %d, Media Type: %v", len(content), mediaType)
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
@@ -1152,11 +1255,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					syncedCount++
 					// Log successful message storage
 					if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
+						logger.Infof("Stored message: [%s] %s -> %s: [%s]",
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType)
 					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
+						logger.Infof("Stored message: [%s] %s -> %s",
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID)
 					}
 				}
 			}
